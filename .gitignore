@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.next/
+.turbo/
+*.env
+!*.env.example
+services/whisper/whisper.cpp/
+services/pyannote/venv/

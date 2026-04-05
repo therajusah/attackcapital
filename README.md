@@ -1,134 +1,183 @@
-# Reliable Recording Chunking Pipeline
+# Live Transcription App
 
-An assignment for building a reliable chunking setup that ensures recording data stays accurate in all cases — no data loss, no silent failures.
+Real-time speech-to-text transcription with speaker diarization. Speak into your mic and see a live transcript with speaker labels, powered by whisper.cpp (local, no API keys).
 
 ## How It Works
 
 ```
-Client (Browser)
-    │
-    ├── 1. Record & chunk data on the client side
-    ├── 2. Store chunks in OPFS (Origin Private File System)
-    ├── 3. Upload chunks to a storage bucket
-    ├── 4. On success → acknowledge (ack) to the database
-    │
-    └── Recovery: if DB has ack but chunk is missing from bucket
-        └── Re-send from OPFS → bucket
+Browser (mic) → WebSocket → Hono Server → whisper.cpp (local AI) → Live Transcript
+                                        → pyannote (speaker ID)  → Speaker Labels
+                                        → PostgreSQL              → Saved Transcripts
 ```
 
-**Main objective:** In all cases, the recording data stays accurate. OPFS acts as the durable client-side buffer — chunks are only cleared after the bucket and DB are both confirmed in sync.
-
-### Flow Details
-
-1. **Client-side chunking** — Recording data is split into chunks in the browser
-2. **OPFS storage** — Each chunk is persisted to the Origin Private File System before any network call, so nothing is lost if the tab closes or the network drops
-3. **Bucket upload** — Chunks are uploaded to a storage bucket (can be a local bucket for testing, e.g. MinIO or a local S3-compatible store)
-4. **DB acknowledgment** — Once the bucket confirms receipt, an ack record is written to the database
-5. **Reconciliation** — If the DB shows an ack but the chunk is missing from the bucket (e.g. bucket purge, replication lag), the client re-uploads from OPFS to restore consistency
+- **Live streaming** — real-time transcription as you speak
+- **Speaker diarization** — identifies 3-4 different speakers (optional, requires pyannote)
+- **Long recordings** — handles 3-4 hour sessions with flat memory usage
+- **Durability** — OPFS client-side buffer ensures no data loss on crashes
+- **Session history** — past transcripts saved and browsable
+- **100% local** — all AI runs on your machine, no cloud APIs
 
 ## Tech Stack
 
-- **Next.js** — Frontend (App Router)
-- **Hono** — Backend API server
-- **Bun** — Runtime
+- **Next.js 16** — Frontend (App Router)
+- **Hono + Bun** — Backend API + WebSocket server
+- **whisper.cpp** — Speech-to-text (Metal accelerated on Apple Silicon)
+- **pyannote-audio** — Speaker diarization (optional)
 - **Drizzle ORM + PostgreSQL** — Database
 - **TailwindCSS + shadcn/ui** — UI
 - **Turborepo** — Monorepo build system
 
-## Getting Started
+## Prerequisites
+
+- **Node.js** >= 18
+- **Bun** runtime (`curl -fsSL https://bun.sh/install | bash`)
+- **Docker** (for PostgreSQL)
+- **CMake** (`brew install cmake` on macOS)
+- **Python 3.10+** (only if using speaker diarization)
+
+## Quick Start (5 minutes)
+
+### 1. Install dependencies
 
 ```bash
 npm install
 ```
 
-### Database Setup
+### 2. Start PostgreSQL
 
-1. Make sure you have a PostgreSQL database set up.
-2. Update your `apps/server/.env` with your PostgreSQL connection details.
-3. Apply the schema:
+```bash
+npm run db:start
+```
+
+### 3. Create environment files
+
+**`apps/server/.env`:**
+```
+DATABASE_URL=postgresql://postgres:password@localhost:5432/my-better-t-app
+CORS_ORIGIN=http://localhost:3001
+WHISPER_SERVER_URL=http://localhost:8080
+PYANNOTE_SERVER_URL=http://localhost:8081
+```
+
+**`apps/web/.env`:**
+```
+NEXT_PUBLIC_SERVER_URL=http://localhost:3000
+```
+
+### 4. Push database schema
 
 ```bash
 npm run db:push
 ```
 
-### Run Development
+### 5. Build and start whisper.cpp
 
+```bash
+# One-time setup (clones, builds with Metal, downloads model ~466MB)
+bash services/whisper/setup.sh
+
+# Start the whisper server
+cd services/whisper/whisper.cpp
+./build/bin/whisper-server -m models/ggml-small.bin --host 0.0.0.0 --port 8080
+```
+
+### 6. Start the app
+
+In a new terminal:
 ```bash
 npm run dev
 ```
 
-- Web app: [http://localhost:3001](http://localhost:3001)
-- API server: [http://localhost:3000](http://localhost:3000)
+Open **http://localhost:3001**, click **Start**, and speak!
 
-## Load Testing
+## Optional: Speaker Diarization
 
-Target: **300,000 requests** to validate the chunking pipeline under heavy load.
+To identify different speakers, set up pyannote-audio:
 
-### Setup
+### 1. Get a free HuggingFace token
 
-Use a load testing tool like [k6](https://k6.io), [autocannon](https://github.com/mcollina/autocannon), or [artillery](https://artillery.io) to simulate concurrent chunk uploads.
+1. Create account at https://huggingface.co
+2. Go to https://huggingface.co/settings/tokens and create a token
+3. Accept model terms at https://huggingface.co/pyannote/speaker-diarization-3.1
 
-Example with **k6**:
-
-```js
-import http from "k6/http";
-import { check } from "k6";
-
-export const options = {
-  scenarios: {
-    chunk_uploads: {
-      executor: "constant-arrival-rate",
-      rate: 5000,           // 5,000 req/s
-      timeUnit: "1s",
-      duration: "1m",       // → 300K requests in 60s
-      preAllocatedVUs: 500,
-      maxVUs: 1000,
-    },
-  },
-};
-
-export default function () {
-  const payload = JSON.stringify({
-    chunkId: `chunk-${__VU}-${__ITER}`,
-    data: "x".repeat(1024), // 1KB dummy chunk
-  });
-
-  const res = http.post("http://localhost:3000/api/chunks/upload", payload, {
-    headers: { "Content-Type": "application/json" },
-  });
-
-  check(res, {
-    "status 200": (r) => r.status === 200,
-  });
-}
-```
-
-Run:
+### 2. Install and start pyannote
 
 ```bash
-k6 run load-test.js
+cd services/pyannote
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+
+# Start the service (replace with your token)
+HUGGINGFACE_TOKEN=hf_your_token_here uvicorn main:app --port 8081
 ```
 
-### What to Validate
+Without pyannote, the app works fine — all speech is labeled "Speaker 1".
 
-- **No data loss** — every ack in the DB has a matching chunk in the bucket
-- **OPFS recovery** — chunks survive client disconnects and can be re-uploaded
-- **Throughput** — server handles sustained 5K req/s without dropping chunks
-- **Consistency** — reconciliation catches and repairs any bucket/DB mismatches after the run
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────┐
+│ Browser (localhost:3001)                                │
+│  ├─ Mic capture → PCM 16kHz mono                       │
+│  ├─ WebSocket stream to server                         │
+│  ├─ OPFS buffer (crash durability)                     │
+│  └─ Live transcript display with speaker colors        │
+└───────────────────┬─────────────────────────────────────┘
+                    │ WebSocket (binary audio)
+┌───────────────────┴─────────────────────────────────────┐
+│ Hono Server (localhost:3000)                            │
+│  ├─ Sliding window buffer (30s, memory-safe)            │
+│  ├─ Sends audio to whisper.cpp → text + timestamps      │
+│  ├─ Sends audio to pyannote → speaker labels            │
+│  ├─ Merges & deduplicates results                       │
+│  ├─ Streams back to client via WebSocket                │
+│  └─ Saves segments to PostgreSQL                        │
+└──────┬──────────────────┬───────────────────────────────┘
+       │                  │
+┌──────┴──────┐  ┌────────┴────────┐  ┌──────────────────┐
+│ whisper.cpp │  │ pyannote-audio  │  │ PostgreSQL       │
+│ :8080       │  │ :8081 (optional)│  │ :5432            │
+│ Metal/GPU   │  │ Python/FastAPI  │  │ Docker           │
+└─────────────┘  └─────────────────┘  └──────────────────┘
+```
 
 ## Project Structure
 
 ```
-recoding-assignment/
 ├── apps/
-│   ├── web/         # Frontend (Next.js) — chunking, OPFS, upload logic
-│   └── server/      # Backend API (Hono) — bucket upload, DB ack
+│   ├── web/                  # Next.js frontend
+│   │   ├── src/app/page.tsx           # Main transcription page
+│   │   ├── src/hooks/use-transcription-ws.ts  # WebSocket streaming hook
+│   │   ├── src/hooks/use-opfs-buffer.ts       # OPFS durability hook
+│   │   ├── src/components/transcript-view.tsx  # Live transcript display
+│   │   └── src/components/session-list.tsx     # Past sessions sidebar
+│   └── server/               # Hono + Bun backend
+│       ├── src/routes/transcribe-ws.ts  # WebSocket handler
+│       ├── src/routes/sessions.ts       # REST API for sessions
+│       ├── src/lib/whisper-client.ts    # whisper.cpp HTTP client
+│       ├── src/lib/diarize-client.ts    # pyannote HTTP client
+│       ├── src/lib/audio-buffer.ts      # Sliding window buffer
+│       └── src/lib/segment-merger.ts    # Text + speaker merger
 ├── packages/
-│   ├── ui/          # Shared shadcn/ui components and styles
-│   ├── db/          # Drizzle ORM schema & queries
-│   ├── env/         # Type-safe environment config
-│   └── config/      # Shared TypeScript config
+│   ├── db/                   # Drizzle ORM schemas (sessions, segments, chunk_acks)
+│   ├── ui/                   # Shared shadcn/ui components
+│   ├── env/                  # Type-safe environment config
+│   └── config/               # Shared TypeScript config
+└── services/
+    ├── whisper/              # whisper.cpp setup script
+    └── pyannote/             # Python diarization microservice
 ```
+
+## API Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `ws://localhost:3000/ws/transcribe` | WebSocket | Live transcription stream |
+| `/api/sessions` | GET | List past sessions (paginated) |
+| `/api/sessions/:id` | GET | Get session with full transcript |
+| `/api/sessions/:id` | DELETE | Delete a session |
+| `/api/sessions/:id/export` | GET | Export transcript as plain text |
 
 ## Available Scripts
 
@@ -138,9 +187,18 @@ recoding-assignment/
 - `npm run dev:server` — Start only the server
 - `npm run check-types` — TypeScript type checking
 - `npm run db:push` — Push schema changes to database
-- `npm run db:generate` — Generate database client/types
-- `npm run db:migrate` — Run database migrations
 - `npm run db:studio` — Open database studio UI
-# attackcapital
-# attackcapital
-# attackcapital
+- `npm run db:start` — Start PostgreSQL container
+- `npm run db:stop` — Stop PostgreSQL container
+
+## Troubleshooting
+
+**"WebSocket connection failed"** — Make sure the Hono server is running (`npm run dev:server`)
+
+**"Transcription processing failed"** — Make sure whisper.cpp server is running on port 8080
+
+**"Diarization failed, falling back to single speaker"** — pyannote isn't running. This is fine — transcription still works, just without speaker labels.
+
+**Database errors** — Run `npm run db:start` then `npm run db:push`
+
+**CMake not found** — Install with `brew install cmake` (macOS) or `apt install cmake` (Linux)
